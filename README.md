@@ -149,7 +149,8 @@ const computer = new CuaDriverComputer({ pid: 2221, windowId: 14328, app: "Calcu
 ```
 
 `AgentDesktopComputer` calls the `agent-desktop` CLI (looked up on `PATH` by default, override with
-`AGENT_DESKTOP_BIN`) and reads by app name; pass `windowId` when several windows exist:
+`AGENT_DESKTOP_BIN`) in headless mode and reads by app name; pass `windowId` (e.g. `"w-4521"`), `session`,
+`agentId`, `surface`, `root`, or `timeoutMs` when needed:
 
 ```js
 const { AgentDesktopComputer } = await import("file:///Users/sj/projects/ultrafast-computer-use/dist/index.js");
@@ -157,10 +158,13 @@ const computer = new AgentDesktopComputer({ app: "Calculator" });
 ```
 
 Both adapters exclude menu-bar items and elements blocked by safety policy, and take a fresh snapshot and
-compare the fingerprint before executing. The CLI provides the same entry points so a single step can be
-run from a shell:
+compare the fingerprint before executing. The CLI and skill wrapper (`skills/ultrafast-computer-use/scripts/run-agent-desktop.sh`)
+provide the same entry points so a single step can be run from a shell:
 
 ```bash
+skills/ultrafast-computer-use/scripts/run-agent-desktop.sh \
+  --app Calculator --goal "Click the 7 button" --execute --max-steps 1
+
 source ~/.config/ultrafast/jev.env
 
 ultrafast-computer-use run --driver cua-driver \

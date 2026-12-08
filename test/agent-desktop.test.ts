@@ -120,6 +120,90 @@ describe("AgentDesktopComputer", () => {
     ]);
   });
 
+  it("supports string window ids and session, agent, surface, root, and timeout options", async () => {
+    const runner = fakeRunner({ current: ENVELOPE });
+    const computer = new AgentDesktopComputer({
+      app: "Calculator",
+      windowId: "w-4521",
+      session: "sess-1",
+      agentId: "worker-1",
+      surface: "window",
+      root: "@s34wa7y3trk22d:e0",
+      timeoutMs: 5000,
+      run: runner.run,
+    });
+
+    const snapshot = await computer.observe();
+    expect(computer.refFor(1)).toBe("@s34wa7y3trk22d:e6");
+    runner.calls.length = 0;
+
+    await computer.execute(snapshot, decision({ targetIndex: 1 }));
+
+    expect(runner.calls[0]).toEqual([
+      "snapshot", "--app", "Calculator", "-i", "--compact",
+      "--session", "sess-1", "--agent-id", "worker-1",
+      "--window-id", "w-4521", "--surface", "window", "--root", "@s34wa7y3trk22d:e0", "--timeout-ms", "5000",
+    ]);
+    expect(runner.calls[1]).toEqual([
+      "click", "--session", "sess-1", "--agent-id", "worker-1", "@s34wa7y3trk22d:e6",
+    ]);
+  });
+
+  it("keeps both CLICK and SCROLL operations when a node advertises both", () => {
+    const { snapshot } = snapshotFromAgentDesktop("Calculator", {
+      ok: true,
+      data: {
+        snapshot_id: "s1",
+        tree: {
+          role: "window",
+          children: [{
+            role: "list",
+            name: "Results",
+            ref_id: "@s1:e1",
+            available_actions: ["Click", "Scroll"],
+          }],
+        },
+      },
+    });
+
+    expect(snapshot.elements[0]?.operations).toEqual([
+      "CLICK", "SCROLL_DOWN", "SCROLL_UP", "SCROLL_LEFT", "SCROLL_RIGHT",
+    ]);
+  });
+
+  it("maps STALE_REF and SNAPSHOT_NOT_FOUND action failures to StaleSnapshotError", async () => {
+    let callCount = 0;
+    const computer = new AgentDesktopComputer({
+      app: "Calculator",
+      run: async (args) => {
+        callCount += 1;
+        if (args[0] === "snapshot") return ENVELOPE;
+        return {
+          ok: false,
+          command: "click",
+          error: { code: callCount === 3 ? "STALE_REF" : "SNAPSHOT_NOT_FOUND", message: "ref expired" },
+        };
+      },
+    });
+
+    const snapshot = await computer.observe();
+    await expect(computer.execute(snapshot, decision({ targetIndex: 1 }))).rejects.toBeInstanceOf(StaleSnapshotError);
+  });
+
+  it("throws when an agent-desktop action envelope reports ok false", async () => {
+    const computer = new AgentDesktopComputer({
+      app: "Calculator",
+      run: async (args) => (
+        args[0] === "snapshot"
+          ? ENVELOPE
+          : { ok: false, command: "click", error: { code: "ACTION_FAILED", message: "not clickable" } }
+      ),
+    });
+
+    const snapshot = await computer.observe();
+    await expect(computer.execute(snapshot, decision({ targetIndex: 1 }))).rejects.toThrow(/ACTION_FAILED: not clickable/);
+  });
+
   it("rejects a stale decision", async () => {
     const envelope = { current: ENVELOPE };
     const computer = new AgentDesktopComputer({ app: "Calculator", run: fakeRunner(envelope).run });

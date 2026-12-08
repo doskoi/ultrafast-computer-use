@@ -34,7 +34,12 @@ export interface AgentDesktopEnvelope {
 
 export interface AgentDesktopOptions {
   readonly app: string;
-  readonly windowId?: number;
+  readonly windowId?: string | number;
+  readonly session?: string;
+  readonly agentId?: string;
+  readonly surface?: string;
+  readonly root?: string;
+  readonly timeoutMs?: number;
   readonly bin?: string;
   readonly run?: AgentDesktopRunner;
   readonly waitMs?: number;
@@ -43,10 +48,48 @@ export interface AgentDesktopOptions {
 
 const DEFAULT_BIN = process.env.AGENT_DESKTOP_BIN ?? "agent-desktop";
 
+function parseNonEmptyOption(value: string | undefined, name: string): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.startsWith("-")) {
+    throw new TypeError(`${name} must be a non-empty value without a leading dash`);
+  }
+  return trimmed;
+}
+
+function parseWindowId(value: string | number | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError("windowId must be a positive integer or non-empty window ID string");
+    }
+    return String(value);
+  }
+  return parseNonEmptyOption(value, "windowId");
+}
+
+function parseJsonObject(text: unknown): unknown {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return typeof parsed === "object" && parsed !== null ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Runs one agent-desktop command and returns its JSON envelope. */
 export async function runAgentDesktop(args: readonly string[], bin = DEFAULT_BIN): Promise<unknown> {
-  const { stdout } = await execFileAsync(bin, [...args], { maxBuffer: 64 * 1024 * 1024 });
-  return JSON.parse(stdout) as unknown;
+  try {
+    const { stdout } = await execFileAsync(bin, [...args], { maxBuffer: 64 * 1024 * 1024 });
+    return JSON.parse(stdout) as unknown;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "stdout" in error) {
+      const envelope = parseJsonObject((error as { readonly stdout?: unknown }).stdout);
+      if (envelope !== undefined) return envelope;
+    }
+    throw error;
+  }
 }
 
 function flatten(node: AgentDesktopNode, out: AgentDesktopNode[]): void {
@@ -86,9 +129,10 @@ export function snapshotFromAgentDesktop(
     if (!clickable && !scrollable) continue;
     const description = describeNode(node);
     if (description === "" || !safety.allows(description)) continue;
-    const operations: ElementOperation[] = scrollable
-      ? ["SCROLL_DOWN", "SCROLL_UP", "SCROLL_LEFT", "SCROLL_RIGHT"]
-      : ["CLICK"];
+    const operations: ElementOperation[] = [
+      ...(clickable ? ["CLICK" as const] : []),
+      ...(scrollable ? ["SCROLL_DOWN" as const, "SCROLL_UP" as const, "SCROLL_LEFT" as const, "SCROLL_RIGHT" as const] : []),
+    ];
     const index = elements.length;
     elements.push({ index, description, operations });
     refs.set(index, node.ref_id as string);
@@ -112,28 +156,68 @@ export function snapshotFromAgentDesktop(
   };
 }
 
+function assertActionOk(result: unknown, action: string): void {
+  if (typeof result !== "object" || result === null) {
+    throw new Error(`agent-desktop ${action} returned an invalid response`);
+  }
+  const envelope = result as AgentDesktopEnvelope;
+  if (envelope.ok === true) return;
+  const code = envelope.error?.code;
+  const message = envelope.error?.message ?? `agent-desktop ${action} failed`;
+  if (code === "STALE_REF" || code === "SNAPSHOT_NOT_FOUND") {
+    throw new StaleSnapshotError();
+  }
+  throw new Error(code ? `${code}: ${message}` : message);
+}
+
 /** ComputerDriver over the agent-desktop CLI. */
 export class AgentDesktopComputer implements ComputerDriver {
   private readonly run: AgentDesktopRunner;
   private readonly waitMs: number;
   private readonly safety: ReadOnlySafetyPolicy;
+  private readonly windowId: string | undefined;
+  private readonly session: string | undefined;
+  private readonly agentId: string | undefined;
+  private readonly surface: string | undefined;
+  private readonly root: string | undefined;
+  private readonly timeoutMs: number | undefined;
   private refs: ReadonlyMap<number, string> = new Map();
 
   constructor(private readonly options: AgentDesktopOptions) {
     if (!options.app.trim()) throw new TypeError("app must be a non-empty string");
-    if (options.windowId !== undefined && (!Number.isSafeInteger(options.windowId) || options.windowId <= 0)) {
-      throw new RangeError("windowId must be a positive integer");
+    this.windowId = parseWindowId(options.windowId);
+    this.session = parseNonEmptyOption(options.session, "session");
+    this.agentId = parseNonEmptyOption(options.agentId, "agentId");
+    this.surface = parseNonEmptyOption(options.surface, "surface");
+    this.root = parseNonEmptyOption(options.root, "root");
+    if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0)) {
+      throw new RangeError("timeoutMs must be a positive integer");
     }
+    this.timeoutMs = options.timeoutMs;
     const bin = options.bin ?? DEFAULT_BIN;
     this.run = options.run ?? ((args) => runAgentDesktop(args, bin));
     this.waitMs = options.waitMs ?? 750;
     this.safety = options.safety ?? new ReadOnlySafetyPolicy();
   }
 
-  private snapshotArgs(): string[] {
-    const args = ["snapshot", "--app", this.options.app, "-i", "--compact"];
-    if (this.options.windowId !== undefined) args.push("--window-id", String(this.options.windowId));
+  private scopeArgs(): string[] {
+    const args: string[] = [];
+    if (this.session !== undefined) args.push("--session", this.session);
+    if (this.agentId !== undefined) args.push("--agent-id", this.agentId);
     return args;
+  }
+
+  private snapshotArgs(): string[] {
+    const args = ["snapshot", "--app", this.options.app, "-i", "--compact", ...this.scopeArgs()];
+    if (this.windowId !== undefined) args.push("--window-id", this.windowId);
+    if (this.surface !== undefined) args.push("--surface", this.surface);
+    if (this.root !== undefined) args.push("--root", this.root);
+    if (this.timeoutMs !== undefined) args.push("--timeout-ms", String(this.timeoutMs));
+    return args;
+  }
+
+  refFor(index: number): string | undefined {
+    return this.refs.get(index);
   }
 
   async observe(): Promise<ComputerSnapshot> {
@@ -163,7 +247,7 @@ export class AgentDesktopComputer implements ComputerDriver {
     const ref = this.refs.get(target.index);
     if (ref === undefined) throw new Error("agent-desktop ref is missing for the selected element");
     if (decision.operation === "CLICK") {
-      await this.run(["click", ref]);
+      assertActionOk(await this.run(["click", ...this.scopeArgs(), ref]), "click");
       return;
     }
     const directions: Partial<Record<Operation, "up" | "down" | "left" | "right">> = {
@@ -174,6 +258,9 @@ export class AgentDesktopComputer implements ComputerDriver {
     };
     const direction = directions[decision.operation];
     if (direction === undefined) throw new Error(`Operation ${decision.operation} is not executable`);
-    await this.run(["scroll", ref, "--direction", direction, "--amount", "3"]);
+    assertActionOk(
+      await this.run(["scroll", ...this.scopeArgs(), ref, "--direction", direction, "--amount", "3"]),
+      "scroll",
+    );
   }
 }

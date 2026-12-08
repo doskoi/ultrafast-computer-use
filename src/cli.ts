@@ -15,13 +15,18 @@ const USAGE = [
   "Usage:",
   "  ultrafast-computer-use decide-file /tmp/request.json",
   "  ultrafast-computer-use run --driver cua-driver --pid N --window-id N --app NAME --goal TEXT [--execute] [--max-steps N]",
-  "  ultrafast-computer-use run --driver agent-desktop --app NAME [--window-id N] --goal TEXT [--execute] [--max-steps N]",
+  "  ultrafast-computer-use run --driver agent-desktop --app NAME [--window-id ID] [--session ID] [--agent-id ID] [--surface KIND] [--root REF] [--timeout-ms N] --goal TEXT [--execute] [--max-steps N]",
 ].join("\n");
 
 interface RunOptions {
   readonly driver: "cua-driver" | "agent-desktop";
   readonly pid?: number;
-  readonly windowId?: number;
+  readonly windowId?: string | number;
+  readonly session?: string;
+  readonly agentId?: string;
+  readonly surface?: string;
+  readonly root?: string;
+  readonly timeoutMs?: number;
   readonly app: string;
   readonly goal: string;
   readonly execute: boolean;
@@ -55,6 +60,12 @@ function parseRun(argv: readonly string[]): RunOptions {
   if (driver !== "cua-driver" && driver !== "agent-desktop") {
     throw new TypeError("--driver must be cua-driver or agent-desktop");
   }
+  const allowedFlags = driver === "cua-driver"
+    ? new Set(["driver", "pid", "window-id", "app", "goal", "max-steps"])
+    : new Set(["driver", "app", "window-id", "session", "agent-id", "surface", "root", "timeout-ms", "goal", "max-steps"]);
+  for (const key of flags.keys()) {
+    if (!allowedFlags.has(key)) throw new TypeError(`Unsupported option for ${driver}: --${key}`);
+  }
   const goal = flags.get("goal");
   if (goal === undefined || goal.trim() === "") throw new TypeError("--goal is required");
   const app = flags.get("app");
@@ -71,7 +82,12 @@ function parseRun(argv: readonly string[]): RunOptions {
       maxSteps,
     };
   }
-  const windowId = flags.has("window-id") ? integerFlag(flags.get("window-id"), "window-id") : undefined;
+  const windowId = flags.get("window-id");
+  const session = flags.get("session");
+  const agentId = flags.get("agent-id");
+  const surface = flags.get("surface");
+  const root = flags.get("root");
+  const timeoutMs = flags.has("timeout-ms") ? integerFlag(flags.get("timeout-ms"), "timeout-ms") : undefined;
   return {
     driver,
     app,
@@ -79,6 +95,11 @@ function parseRun(argv: readonly string[]): RunOptions {
     execute,
     maxSteps,
     ...(windowId === undefined ? {} : { windowId }),
+    ...(session === undefined ? {} : { session }),
+    ...(agentId === undefined ? {} : { agentId }),
+    ...(surface === undefined ? {} : { surface }),
+    ...(root === undefined ? {} : { root }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
   };
 }
 
@@ -93,20 +114,30 @@ function driverFor(options: RunOptions): ComputerDriver {
   return new AgentDesktopComputer({
     app: options.app,
     ...(options.windowId === undefined ? {} : { windowId: options.windowId }),
+    ...(options.session === undefined ? {} : { session: options.session }),
+    ...(options.agentId === undefined ? {} : { agentId: options.agentId }),
+    ...(options.surface === undefined ? {} : { surface: options.surface }),
+    ...(options.root === undefined ? {} : { root: options.root }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
   });
 }
 
 async function runAssistant(options: RunOptions): Promise<void> {
   const policy = new JevPolicy();
   try {
-    const assistant = new ComputerUseAssistant(driverFor(options), policy);
+    const driver = driverFor(options);
+    const assistant = new ComputerUseAssistant(driver, policy);
     if (!options.execute) {
       const { snapshot, decision } = await assistant.suggest(options.goal);
+      const targetRef = driver instanceof AgentDesktopComputer && decision.targetIndex !== null
+        ? driver.refFor(decision.targetIndex)
+        : undefined;
       write({
         ok: true,
         mode: "suggest",
         snapshot: { app: snapshot.app, fingerprint: snapshot.fingerprint, safeElementCount: snapshot.elements.length },
         decision,
+        ...(targetRef === undefined ? {} : { targetRef }),
       });
       return;
     }
